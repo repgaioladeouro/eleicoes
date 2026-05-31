@@ -1,51 +1,4 @@
-<!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mapeamento Político UFOP — Chapa Integrar</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['Inter', 'ui-sans-serif', 'system-ui', 'Segoe UI', 'Roboto', 'Arial', 'sans-serif'],
-          },
-        },
-      },
-    };
-  </script>
-  <script type="importmap">
-    {
-      "imports": {
-        "react": "https://esm.sh/react@18.2.0",
-        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client?external=react",
-        "lucide-react": "https://esm.sh/lucide-react@0.468.0?external=react"
-      }
-    }
-  </script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <style>
-    html { scroll-behavior: smooth; }
-    body { margin: 0; }
-    #root:empty::before {
-      content: 'Carregando app...';
-      display: flex;
-      min-height: 100vh;
-      align-items: center;
-      justify-content: center;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-      color: #312e81;
-      font-weight: 800;
-    }
-  </style>
-</head>
-<body>
-  <noscript>Este app precisa de JavaScript ativado para funcionar.</noscript>
-  <div id="root"></div>
-  <script type="text/babel" data-type="module" data-presets="react">
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   AlertTriangle,
@@ -80,6 +33,24 @@ import {
   XCircle,
 } from 'lucide-react';
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || `${window.location.protocol}//${window.location.hostname}:3001`).replace(/\/$/, '');
+
+async function backendFetch(path, options = {}) {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error || 'Erro de comunicação com o backend.');
+  }
+  return data;
+}
+
 const STORAGE_VERSION = 'v5_estimativa_sisu_11273';
 const STORAGE_KEYS = {
   caData: `ufop_integrar_caData_${STORAGE_VERSION}`,
@@ -87,13 +58,10 @@ const STORAGE_KEYS = {
   tasks: `ufop_integrar_tasks_${STORAGE_VERSION}`,
   demands: `ufop_integrar_demands_${STORAGE_VERSION}`,
   aiBrief: `ufop_integrar_aiBrief_${STORAGE_VERSION}`,
-  apiKey: `ufop_integrar_apiKey_${STORAGE_VERSION}`,
-  modelName: `ufop_integrar_modelName_${STORAGE_VERSION}`,
 };
 
 const TARGET_TOTAL_STUDENTS = 11273;
 const TARGET_EM_STUDENTS = 3228;
-const DEFAULT_MODEL_NAME = 'gemini-1.5-flash';
 
 const ACADEMIC_UNITS = [
   { id: 'EEF', name: 'ESCOLA DE EDUCAÇÃO FÍSICA', courses: ['Educação Física'] },
@@ -423,17 +391,6 @@ function normalizeCaData(raw) {
   return normalized;
 }
 
-function downloadJson(filename, payload) {
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
 
 function isOverdue(date, status) {
   if (!date || status === 'Concluída') return false;
@@ -489,7 +446,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('painel');
   const [toast, setToast] = useState(null);
   const [toastTone, setToastTone] = useState('slate');
-  const [confirmReset, setConfirmReset] = useState(false);
   const [query, setQuery] = useState('');
   const [areaFilter, setAreaFilter] = useState('Todas');
   const [statusFilter, setStatusFilter] = useState('Todos');
@@ -499,8 +455,6 @@ export default function App() {
   const [tasks, setTasks] = useState(() => safeParse(localStorage.getItem(STORAGE_KEYS.tasks), []));
   const [demands, setDemands] = useState(() => safeParse(localStorage.getItem(STORAGE_KEYS.demands), []));
   const [aiBrief, setAiBrief] = useState(() => localStorage.getItem(STORAGE_KEYS.aiBrief) || '');
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem(STORAGE_KEYS.apiKey) || '');
-  const [modelName, setModelName] = useState(() => localStorage.getItem(STORAGE_KEYS.modelName) || DEFAULT_MODEL_NAME);
 
   const [newTask, setNewTask] = useState({ title: '', area: 'Articulação com CA\'s (CDEB)', deadline: '', status: 'Pendente', priority: 'Média' });
   const [newDemand, setNewDemand] = useState({ title: '', origin: '', area: 'Articulação com CA\'s (CDEB)', owner: '', dueDate: '', priority: 'Média', status: 'Pendente', notes: '' });
@@ -513,13 +467,73 @@ export default function App() {
 
   const courses = useMemo(() => flattenCourses(), []);
 
+  const remoteHydratedRef = useRef(false);
+  const saveTimerRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadRemoteState() {
+      try {
+        const remote = await backendFetch('/api/state');
+        if (cancelled) return;
+
+        setCaData(normalizeCaData(remote.caData || {}));
+        setScenarioNotes(String(remote.scenarioNotes || ''));
+        setTasks(Array.isArray(remote.tasks) ? remote.tasks : []);
+        setDemands(Array.isArray(remote.demands) ? remote.demands : []);
+        setAiBrief(String(remote.aiBrief || ''));
+        showToast('Dados carregados do backend/db.json.', 'green');
+      } catch (error) {
+        if (!cancelled) {
+          console.error(error);
+          showToast('Backend indisponível. O app abriu com cache local até a API responder.', 'amber');
+        }
+      } finally {
+        if (!cancelled) remoteHydratedRef.current = true;
+      }
+    }
+
+    loadRemoteState();
+
+    return () => {
+      cancelled = true;
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
   useEffect(() => localStorage.setItem(STORAGE_KEYS.caData, JSON.stringify(caData)), [caData]);
   useEffect(() => localStorage.setItem(STORAGE_KEYS.scenarioNotes, scenarioNotes), [scenarioNotes]);
   useEffect(() => localStorage.setItem(STORAGE_KEYS.tasks, JSON.stringify(tasks)), [tasks]);
   useEffect(() => localStorage.setItem(STORAGE_KEYS.demands, JSON.stringify(demands)), [demands]);
   useEffect(() => localStorage.setItem(STORAGE_KEYS.aiBrief, aiBrief), [aiBrief]);
-  useEffect(() => localStorage.setItem(STORAGE_KEYS.apiKey, apiKey), [apiKey]);
-  useEffect(() => localStorage.setItem(STORAGE_KEYS.modelName, modelName), [modelName]);
+
+  useEffect(() => {
+    if (!remoteHydratedRef.current) return undefined;
+
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(async () => {
+      try {
+        await backendFetch('/api/state', {
+          method: 'PUT',
+          body: JSON.stringify({
+            caData,
+            scenarioNotes,
+            tasks,
+            demands,
+            aiBrief,
+          }),
+        });
+      } catch (error) {
+        console.error(error);
+        showToast('Não foi possível salvar no backend/db.json agora.', 'red');
+      }
+    }, 700);
+
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, [caData, scenarioNotes, tasks, demands, aiBrief]);
 
   const stats = useMemo(() => {
     let totalStudents = 0;
@@ -693,51 +707,39 @@ export default function App() {
     }));
   }
 
-  function exportData() {
-    downloadJson('mapeamento-politico-ufop-integrar.json', {
-      app: 'Mapeamento Político UFOP',
-      version: STORAGE_VERSION,
-      exportedAt: new Date().toISOString(),
-      officialTargets: { totalStudents: TARGET_TOTAL_STUDENTS, emStudents: TARGET_EM_STUDENTS },
-      caData,
-      tasks,
-      demands,
-      scenarioNotes,
-      aiBrief,
-    });
-    showToast('Arquivo JSON exportado com sucesso.', 'green');
-  }
 
-  function importData(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (readerEvent) => {
-      try {
-        const parsed = JSON.parse(String(readerEvent.target?.result || '{}'));
-        setCaData(normalizeCaData(parsed.caData || parsed));
-        setTasks(Array.isArray(parsed.tasks) ? parsed.tasks : []);
-        setDemands(Array.isArray(parsed.demands) ? parsed.demands : []);
-        setScenarioNotes(String(parsed.scenarioNotes || ''));
-        setAiBrief(String(parsed.aiBrief || ''));
-        showToast('Importação concluída. Confira os validadores oficiais.', 'green');
-      } catch {
-        showToast('Arquivo inválido. A importação não foi aplicada.', 'red');
-      }
-    };
-    reader.readAsText(file);
-    event.target.value = '';
-  }
+  async function resetDatabase() {
+    const confirmReset = window.confirm(
+      'Tem certeza que deseja reiniciar o db.json? Essa ação vai apagar demandas, tarefas, anotações e mapeamentos salvos.'
+    );
 
-  function resetOfficialBase() {
-    setCaData(buildOfficialBase());
-    setScenarioOverrides({});
-    setConfirmReset(false);
-    localStorage.removeItem('ufop_integrar_map_v2');
-    localStorage.removeItem('ufop_events_v2');
-    localStorage.removeItem('ufop_tasks_v2');
-    localStorage.removeItem('ufop_scenarios_v2');
-    showToast('Base reiniciada com a estimativa SISU ajustada para 11.273 alunos.', 'green');
+    if (!confirmReset) return;
+
+    try {
+      const response = await backendFetch('/api/state/reset', {
+        method: 'POST',
+      });
+
+      const resetState = response?.state || {};
+
+      setCaData(normalizeCaData(resetState.caData || {}));
+      setScenarioNotes(String(resetState.scenarioNotes || ''));
+      setTasks(Array.isArray(resetState.tasks) ? resetState.tasks : []);
+      setDemands(Array.isArray(resetState.demands) ? resetState.demands : []);
+      setAiBrief(String(resetState.aiBrief || ''));
+      setScenarioOverrides({});
+
+      localStorage.removeItem(STORAGE_KEYS.caData);
+      localStorage.removeItem(STORAGE_KEYS.scenarioNotes);
+      localStorage.removeItem(STORAGE_KEYS.tasks);
+      localStorage.removeItem(STORAGE_KEYS.demands);
+      localStorage.removeItem(STORAGE_KEYS.aiBrief);
+
+      showToast('db.json reiniciado com sucesso.', 'green');
+    } catch (error) {
+      console.error(error);
+      showToast('Erro ao reiniciar o db.json.', 'red');
+    }
   }
 
   function applySisuEstimatesToCurrentMap() {
@@ -824,8 +826,7 @@ export default function App() {
     return `Você é a IA Integrar, assistente interno de organização e comunicação institucional da Chapa Integrar no DCE UFOP 26-27.
 
 REGRAS OBRIGATÓRIAS:
-${PLAN_CONTEXT.rulesForAI.map((rule) => `- ${rule}`).join('
-')}
+${PLAN_CONTEXT.rulesForAI.map((rule) => `- ${rule}`).join('\n')}
 
 IDENTIDADE:
 - ${PLAN_CONTEXT.identity}
@@ -836,9 +837,7 @@ PLANO DE GESTÃO EMBUTIDO:
 ${PLAN_CONTEXT.axes.map((axis) => `## ${axis.name}
 Resumo: ${axis.summary}
 Propostas: ${axis.proposals.join('; ')}
-Tom: ${axis.language}`).join('
-
-')}
+Tom: ${axis.language}`).join('\n\n')}
 
 CRONOGRAMA E RECORRÊNCIAS:
 Recorrências: ${PLAN_CONTEXT.recurringActions.map((item) => `${item.area}: ${item.title}`).join(' | ')}
@@ -856,7 +855,6 @@ DADOS DO APP AGORA:
 
   async function handleAiAction(actionType) {
     if (actionType === 'whatsapp' && !aiSelectedCourse) return showToast('Selecione um curso para gerar a mensagem.', 'amber');
-    if (!apiKey.trim()) return showToast('Informe sua chave do Gemini para usar a IA neste arquivo único.', 'amber');
     setAiLoading(true);
     setAiResult('');
 
@@ -878,34 +876,23 @@ TAREFA: Crie uma pauta objetiva para reunião com entidade de base ou roda de co
 TAREFA: Crie um texto para post de Instagram sobre a área em foco, com título curto, legenda objetiva e chamada para participação. Não prometa o que não está no plano.`,
     };
 
-    const selectedModel = modelName.trim().startsWith('gpt') ? DEFAULT_MODEL_NAME : (modelName.trim() || DEFAULT_MODEL_NAME);
-
     try {
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`, {
+      const data = await backendFetch('/api/ai/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompts[actionType] }] }],
-          generationConfig: {
-            temperature: 0.55,
-            topP: 0.9,
-            maxOutputTokens: 1400,
-          },
+          prompt: prompts[actionType],
         }),
       });
 
-      const data = await response.json();
-      const outputText = data?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('
-').trim() || '';
-
-      if (!response.ok || !outputText) {
-        setAiResult(data?.error?.message || 'Não foi possível gerar o texto. Verifique a chave do Gemini, o modelo e a conexão.');
+      if (!data?.text) {
+        setAiResult('A IA respondeu, mas não retornou texto.');
         return;
       }
 
-      setAiResult(outputText);
-    } catch {
-      setAiResult('Erro de conexão ao tentar consultar o Gemini.');
+      setAiResult(data.text);
+    } catch (error) {
+      console.error(error);
+      setAiResult(error.message || 'Erro de conexão ao tentar consultar a IA pelo backend.');
     } finally {
       setAiLoading(false);
     }
@@ -932,17 +919,13 @@ TAREFA: Crie um texto para post de Instagram sobre a área em foco, com título 
               <h1 className="text-xl font-black uppercase tracking-wider">Mapeamento Político UFOP</h1>
               <p className="text-xs font-semibold text-indigo-200">Chapa Integrar • DCE UFOP 26-27 • diagnóstico, cenários, demandas e tarefas</p>
               <div className="mt-3 flex flex-wrap gap-2">
-                <button onClick={exportData} className="inline-flex items-center gap-2 rounded-xl bg-indigo-800 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition hover:bg-indigo-700"><Download size={14} /> Exportar JSON</button>
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-800 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition hover:bg-indigo-700"><Upload size={14} /> Importar JSON<input type="file" accept="application/json,.json" onChange={importData} className="hidden" /></label>
-                <button onClick={() => setConfirmReset((value) => !value)} className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition hover:bg-slate-800"><RotateCcw size={14} /> Limpar cache</button>
-                <button onClick={applySisuEstimatesToCurrentMap} className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition hover:bg-emerald-800"><Calculator size={14} /> Recalcular SISU</button>
+                <button
+                  onClick={resetDatabase}
+                  className="inline-flex items-center gap-2 rounded-xl bg-rose-700 px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition hover:bg-rose-800"
+                >
+                  <RotateCcw size={14} /> Resetar Dados
+                </button>
               </div>
-              {confirmReset && (
-                <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-50 shadow-lg">
-                  <p className="font-bold">Isso reinicia a base oficial em 11.273 alunos e remove chaves antigas do localStorage.</p>
-                  <div className="mt-2 flex flex-wrap gap-2"><button onClick={resetOfficialBase} className="rounded-lg bg-amber-400 px-3 py-1.5 font-black text-indigo-950 hover:bg-amber-300">Reiniciar com 11.273</button><button onClick={() => setConfirmReset(false)} className="rounded-lg bg-white/10 px-3 py-1.5 font-black text-white hover:bg-white/15">Cancelar</button></div>
-                </div>
-              )}
             </div>
           </div>
 
@@ -1225,7 +1208,7 @@ TAREFA: Crie um texto para post de Instagram sobre a área em foco, com título 
 
         {activeTab === 'ia' && (
           <section className="space-y-6">
-            <Card className="overflow-hidden"><div className="bg-gradient-to-r from-indigo-950 to-indigo-800 p-6 text-white"><h2 className="flex items-center gap-2 text-2xl font-black"><Bot /> IA Integrar</h2><p className="mt-2 max-w-3xl text-sm font-medium text-indigo-100">O Plano de Gestão já está embutido no código. Use o complemento apenas para contexto do dia, evento, curso ou demanda específica.</p></div><div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-3"><div className="space-y-4"><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Chave API Gemini</span><input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Cole sua API key aqui" className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium outline-none focus:ring-2 focus:ring-indigo-500" /></label><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Modelo</span><input value={modelName} onChange={(e) => setModelName(e.target.value)} className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium outline-none focus:ring-2 focus:ring-indigo-500" /></label><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Área em foco</span><select value={aiSelectedArea} onChange={(e) => setAiSelectedArea(e.target.value)} className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500">{AREAS.map((area) => <option key={area}>{area}</option>)}</select></label><div className="rounded-2xl border border-slate-200 bg-slate-50 p-4"><p className="font-black text-slate-900">Curso para WhatsApp</p><select value={aiSelectedCourse} onChange={(e) => setAiSelectedCourse(e.target.value)} className="mt-3 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500"><option value="">Selecione um curso...</option>{courses.map((c) => c.course).sort((a, b) => a.localeCompare(b, 'pt-BR')).map((course) => <option key={course}>{course}</option>)}</select></div><div className="grid grid-cols-1 gap-2"><button onClick={() => handleAiAction('relatorio')} disabled={aiLoading} className="rounded-xl bg-indigo-700 px-4 py-3 text-left text-sm font-black text-white hover:bg-indigo-800 disabled:opacity-50"><TrendingUp className="mr-2 inline" size={18} /> Relatório estratégico</button><button onClick={() => handleAiAction('whatsapp')} disabled={aiLoading || !aiSelectedCourse} className="rounded-xl bg-emerald-700 px-4 py-3 text-left text-sm font-black text-white hover:bg-emerald-800 disabled:opacity-50"><Send className="mr-2 inline" size={18} /> WhatsApp institucional</button><button onClick={() => handleAiAction('pitch')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><MessageSquare className="mr-2 inline" size={18} /> Pitch de campanha</button><button onClick={() => handleAiAction('pauta')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><ClipboardList className="mr-2 inline" size={18} /> Pauta de reunião</button><button onClick={() => handleAiAction('post')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><Megaphone className="mr-2 inline" size={18} /> Post/legenda</button></div></div><div className="space-y-4 lg:col-span-2"><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Complemento para a IA</span><textarea value={aiBrief} onChange={(e) => setAiBrief(e.target.value)} rows={6} placeholder="Ex.: hoje a reunião é com representantes da Escola de Minas; foco em moradia, RU e demandas acadêmicas..." className="w-full resize-none rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm font-medium leading-relaxed outline-none focus:bg-white focus:ring-2 focus:ring-indigo-500" /></label><Card className="min-h-[420px] p-5"><div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3"><h3 className="flex items-center gap-2 font-black text-slate-900"><FileText size={18} /> Resultado</h3>{aiLoading && <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-black text-indigo-700">Processando...</span>}</div><div className="min-h-[320px] rounded-2xl border border-slate-200 bg-slate-50 p-4">{aiLoading ? <div className="flex min-h-[280px] flex-col items-center justify-center text-indigo-500"><Bot size={42} className="mb-3 animate-bounce" /><p className="text-sm font-black">Consultando o plano, cenário e tarefas...</p></div> : aiResult ? <div className="whitespace-pre-wrap text-sm font-medium leading-relaxed text-slate-700">{aiResult}</div> : <div className="flex min-h-[280px] items-center justify-center px-8 text-center text-sm font-medium text-slate-400">Escolha uma ferramenta ao lado. A IA usará o Plano de Gestão embutido, dados do mapa, demandas e tarefas.</div>}</div></Card></div></div></Card>
+            <Card className="overflow-hidden"><div className="bg-gradient-to-r from-indigo-950 to-indigo-800 p-6 text-white"><h2 className="flex items-center gap-2 text-2xl font-black"><Bot /> IA Integrar</h2><p className="mt-2 max-w-3xl text-sm font-medium text-indigo-100">O Plano de Gestão já está embutido no código. Use o complemento apenas para contexto do dia, evento, curso ou demanda específica.</p></div><div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-3"><div className="space-y-4"><div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-bold leading-relaxed text-emerald-800">IA configurada pelo servidor. A chave fica protegida no arquivo .env do backend.</div><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Área em foco</span><select value={aiSelectedArea} onChange={(e) => setAiSelectedArea(e.target.value)} className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500">{AREAS.map((area) => <option key={area}>{area}</option>)}</select></label><div className="rounded-2xl border border-slate-200 bg-slate-50 p-4"><p className="font-black text-slate-900">Curso para WhatsApp</p><select value={aiSelectedCourse} onChange={(e) => setAiSelectedCourse(e.target.value)} className="mt-3 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500"><option value="">Selecione um curso...</option>{courses.map((c) => c.course).sort((a, b) => a.localeCompare(b, 'pt-BR')).map((course) => <option key={course}>{course}</option>)}</select></div><div className="grid grid-cols-1 gap-2"><button onClick={() => handleAiAction('relatorio')} disabled={aiLoading} className="rounded-xl bg-indigo-700 px-4 py-3 text-left text-sm font-black text-white hover:bg-indigo-800 disabled:opacity-50"><TrendingUp className="mr-2 inline" size={18} /> Relatório estratégico</button><button onClick={() => handleAiAction('whatsapp')} disabled={aiLoading || !aiSelectedCourse} className="rounded-xl bg-emerald-700 px-4 py-3 text-left text-sm font-black text-white hover:bg-emerald-800 disabled:opacity-50"><Send className="mr-2 inline" size={18} /> WhatsApp institucional</button><button onClick={() => handleAiAction('pitch')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><MessageSquare className="mr-2 inline" size={18} /> Pitch de campanha</button><button onClick={() => handleAiAction('pauta')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><ClipboardList className="mr-2 inline" size={18} /> Pauta de reunião</button><button onClick={() => handleAiAction('post')} disabled={aiLoading} className="rounded-xl bg-white px-4 py-3 text-left text-sm font-black text-indigo-900 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"><Megaphone className="mr-2 inline" size={18} /> Post/legenda</button></div></div><div className="space-y-4 lg:col-span-2"><label><span className="mb-1 block text-xs font-black uppercase tracking-wider text-slate-500">Complemento para a IA</span><textarea value={aiBrief} onChange={(e) => setAiBrief(e.target.value)} rows={6} placeholder="Ex.: hoje a reunião é com representantes da Escola de Minas; foco em moradia, RU e demandas acadêmicas..." className="w-full resize-none rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm font-medium leading-relaxed outline-none focus:bg-white focus:ring-2 focus:ring-indigo-500" /></label><Card className="min-h-[420px] p-5"><div className="mb-4 flex items-center justify-between border-b border-slate-100 pb-3"><h3 className="flex items-center gap-2 font-black text-slate-900"><FileText size={18} /> Resultado</h3>{aiLoading && <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-black text-indigo-700">Processando...</span>}</div><div className="min-h-[320px] rounded-2xl border border-slate-200 bg-slate-50 p-4">{aiLoading ? <div className="flex min-h-[280px] flex-col items-center justify-center text-indigo-500"><Bot size={42} className="mb-3 animate-bounce" /><p className="text-sm font-black">Consultando o plano, cenário e tarefas...</p></div> : aiResult ? <div className="whitespace-pre-wrap text-sm font-medium leading-relaxed text-slate-700">{aiResult}</div> : <div className="flex min-h-[280px] items-center justify-center px-8 text-center text-sm font-medium text-slate-400">Escolha uma ferramenta ao lado. A IA usará o Plano de Gestão embutido, dados do mapa, demandas e tarefas.</div>}</div></Card></div></div></Card>
           </section>
         )}
 
@@ -1238,7 +1221,8 @@ TAREFA: Crie um texto para post de Instagram sobre a área em foco, com título 
         )}
       </main>
 
-      <style dangerouslySetInnerHTML={{ __html: `
+      <style dangerouslySetInnerHTML={{
+        __html: `
         .custom-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
         .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
         .custom-scrollbar::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 999px; }
@@ -1251,7 +1235,3 @@ TAREFA: Crie um texto para post de Instagram sobre a área em foco, com título 
 }
 
 createRoot(document.getElementById('root')).render(<App />);
-
-  </script>
-</body>
-</html>
